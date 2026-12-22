@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AZOTA AI – Tự Tạo Đề & Tự Luyện Tập</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { darkMode: 'class' };</script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 min-h-screen transition-colors">
+  <div id="app"></div>
+
+  <script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+    const state = {
+      dark: localStorage.getItem('azota_dark') === '1',
+      cfg: JSON.parse(localStorage.getItem('azota_cfg') || '{"sbUrl":"","sbKey":"","geminiKey":""}'),
+      sb: null,
+      user: null,
+      tab: 'home', // home | edit | exam | history
+      authMode: 'login', // login | register
+      exams: [],
+      attempts: [],
+      activeExam: null,
+      activeQuestions: [],
+      answers: {},
+      flagged: {},
+      qIdx: 0,
+      timeLeft: 0,
+      timerId: null,
+      lastResult: null,
+      showExplain: true,
+      search: '',
+      subjectFilter: '',
+      gradeFilter: '',
+      busy: false,
+      msg: ''
+    };
+
+    function applyDark() {
+      document.documentElement.classList.toggle('dark', state.dark);
+      localStorage.setItem('azota_dark', state.dark ? '1' : '0');
+    }
+
+    function initSupabase() {
+      if (state.cfg.sbUrl && state.cfg.sbKey) {
+        state.sb = window.supabase.createClient(state.cfg.sbUrl, state.cfg.sbKey);
+        state.sb.auth.getSession().then(({ data }) => {
+          state.user = data.session?.user || null;
+          if (state.user) refreshData();
+          render();
+        });
+        state.sb.auth.onAuthStateChange((_e, session) => {
+          state.user = session?.user || null;
+          if (state.user) refreshData();
+          render();
+        });
+      }
+    }
+
+    async function refreshData() {
+      if (!state.sb || !state.user) return;
+      const [{ data: exams }, { data: attempts }] = await Promise.all([
+        state.sb.from('exams').select('*').order('created_at', { ascending: false }),
+        state.sb.from('exam_attempts').select('*').eq('user_id', state.user.id).order('submitted_at', { ascending: false })
+      ]);
+      state.exams = exams || [];
+      state.attempts = attempts || [];
+      render();
+    }
+
+    async function extractFileText(file) {
+      const name = file.name.toLowerCase();
+      const buf = await file.arrayBuffer();
+      if (name.endsWith('.docx')) {
+        const res = await mammoth.extractRawText({ arrayBuffer: buf });
+        return res.value;
+      }
+      if (name.endsWith('.pdf')) {
+        const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+        let out = '';
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const tc = await page.getTextContent();
+          out += tc.items.map(it => it.str).join(' ') + '\n';
+        }
+        return out;
+      }
+      if (name.endsWith('.pptx')) {
+        const zip = await JSZip.loadAsync(buf);
+        const slides = Object.keys(zip.files).filter(k => k.startsWith('ppt/slides/slide') && k.endsWith('.xml'));
+        let out = '';
+        for (const s of slides) {
+          const xml = await zip.files[s].async('text');
+          const matches = xml.match(/<a:t>(.*?)<\/a:t>/g) || [];
+          out += matches.map(m => m.replace(/<\/?a:t>/g, '')).join(' ') + '\n';
+        }
+        return out;
+      }
+      throw new Error('Chỉ hỗ trợ .docx, .pdf, .pptx');
+    }
+
+    async function generateExam(e) {
+      e.preventDefault();
+      if (!state.cfg.geminiKey) return alert('Nhập Gemini API Key ở mục Cấu hình trước.');
+      const file = document.getElementById('docFile').files[0];
+      if (!file) return alert('Chọn file tài liệu.');
+      state.busy = true;
+      state.msg = 'AI đang đọc tài liệu & tạo đề...';
+      render();
+
+      try {
+        const text = await extractFileText(file);
+        const title = document.getElementById('exTitle').value.trim() || file.name;
+        const subject = document.getElementById('exSubject').value;
+        const grade = document.getElementById('exGrade').value;
+        const difficulty = document.getElementById('exDiff').value;
+        const qType = document.getElementById('exType').value;
+        const count = Number(document.getElementById('exCount').value || 10);
+        const duration = Number(document.getElementById('exDuration').value || 45);
+
+        const prompt = `Đọc tài liệu sau và tạo đúng ${count} câu hỏi cho môn ${subject}, ${grade}, độ khó ${difficulty}, dạng ${qType} (mcq=A/B/C/D, true_false=Đúng/Sai, fill_blank=Điền khuyết). Giữ nguyên kiến thức tài liệu. Phân biệt source_type: "document" (có sẵn đáp án), "ai_inferred" (AI tự suy luận), "unknown" (không xác định được -> correct_answer null). Chỉ trả về JSON array: [{"type":"mcq","content":"...","options":["A. ...","B. ...","C. ...","D. ..."],"correct_answer":"A","explanation":"...","source_type":"ai_inferred"}]. Tài liệu:\n${text.slice(0, 28000)}`;
+
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(state.cfg.geminiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json' }
+          })
+        });
+        const json = await resp.json();
+        if (!resp.ok) throw new Error(json.error?.message || 'Lỗi Gemini API');
+        const raw = json.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+        const qs = JSON.parse(raw);
+
+        const shareCode = Math.random().toString(36).substring(2, 8).toUpperCase();
+        const { data: exam, error: exErr } = await state.sb.from('exams').insert({
+          user_id: state.user.id, title, subject, grade, difficulty, duration_minutes: duration, share_code: shareCode
+        }).select().single();
+        if (exErr) throw exErr;
+
+        const rows = qs.map((q, i) => ({
+          exam_id: exam.id,
+          type: q.type || 'mcq',
+          content: q.content || '',
+          options: q.options || [],
+          correct_answer: q.correct_answer ?? null,
+          explanation: q.explanation || '',
+          source_type: q.source_type || 'ai_inferred',
+          order_index: i
+        }));
+        const { error: qErr } = await state.sb.from('questions').insert(rows);
+        if (qErr) throw qErr;
+
+        await refreshData();
+        openEditor(exam.id);
+      } catch (err) {
+        alert('Lỗi: ' + err.message);
+      } finally {
+        state.busy = false;
+        state.msg = '';
+        render();
+      }
+    }
+
+    async function openEditor(examId) {
+      const [{ data: exam }, { data: qs }] = await Promise.all([
+        state.sb.from('exams').select('*').eq('id', examId).single(),
+        state.sb.from('questions').select('*').eq('exam_id', examId).order('order_index')
+      ]);
+      state.activeExam = exam;
+      state.activeQuestions = qs || [];
+      state.tab = 'edit';
+      render();
+    }
+
+    async function saveEditor() {
+      const ex = state.activeExam;
+      await state.sb.from('exams').update({
+        title: ex.title, duration_minutes: Number(ex.duration_minutes)
+      }).eq('id', ex.id);
+
+      for (let i = 0; i < state.activeQuestions.length; i++) {
+        const q = state.activeQuestions[i];
+        await state.sb.from('questions').update({
+          content: q.content,
+          options: q.options,
+          correct_answer: q.correct_answer,
+          explanation: q.explanation,
+          order_index: i
+        }).eq('id', q.id);
+      }
+      await refreshData();
+      alert('Đã lưu chỉnh sửa đề thi!');
+    }
+
+    async function addQuestion() {
+      const { data } = await state.sb.from('questions').insert({
+        exam_id: state.activeExam.id,
+        type: 'mcq',
+        content: 'Câu hỏi mới',
+        options: ['A. Đáp án A', 'B. Đáp án B', 'C. Đáp án C', 'D. Đáp án D'],
+        correct_answer: 'A',
+        explanation: '',
+        source_type: 'ai_inferred',
+        order_index: state.activeQuestions.length
+      }).select().single();
+      if (data) { state.activeQuestions.push(data); render(); }
+    }
+
+    async function deleteQuestion(idx) {
+      const q = state.activeQuestions[idx];
+      if (q?.id) await state.sb.from('questions').delete().eq('id', q.id);
+      state.activeQuestions.splice(idx, 1);
+      render();
+    }
+
+    function shuffleQuestions() {
+      for (let i = state.activeQuestions.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [state.activeQuestions[i], state.activeQuestions[j]] = [state.activeQuestions[j], state.activeQuestions[i]];
+      }
+      render();
+    }
+
+    async function startExam(examId) {
+      clearInterval(state.timerId);
+      const [{ data: exam }, { data: qs }] = await Promise.all([
+        state.sb.from('exams').select('*').eq('id', examId).single(),
+        state.sb.from('questions').select('*').eq('exam_id', examId).order('order_index')
+      ]);
+      state.activeExam = exam;
+      state.activeQuestions = qs || [];
+      state.answers = JSON.parse(localStorage.getItem('ans_' + examId) || '{}');
+      state.flagged = {};
+      state.qIdx = 0;
+      state.lastResult = null;
+      state.timeLeft = (exam?.duration_minutes || 45) * 60;
+      state.tab = 'exam';
+      render();
+
+      state.timerId = setInterval(() => {
+        if (state.tab !== 'exam' || state.lastResult) return clearInterval(state.timerId);
+        state.timeLeft--;
+        if (state.timeLeft <= 0) {
+          clearInterval(state.timerId);
+          submitExam();
+        } else {
+          const el = document.getElementById('clock');
+          if (el) el.textContent = fmtTime(state.timeLeft);
+        }
+      }, 1000);
+    }
+
+    function setAnswer(qid, val) {
+      state.answers[qid] = val;
+      localStorage.setItem('ans_' + state.activeExam.id, JSON.stringify(state.answers));
+      render();
+    }
+
+    async function submitExam() {
+      clearInterval(state.timerId);
+      let correct = 0, wrong = 0, blank = 0;
+      for (const q of state.activeQuestions) {
+        const u = (state.answers[q.id] || '').trim().toLowerCase();
+        const r = (q.correct_answer || '').trim().toLowerCase();
+        if (!u) blank++;
+        else if (!r) wrong++;
+        else if (u === r || (q.type === 'mcq' && u.startsWith(r))) correct++;
+        else wrong++;
+      }
+      const total = state.activeQuestions.length || 1;
+      const score = Number(((correct / total) * 10).toFixed(2));
+      const { data } = await state.sb.from('exam_attempts').insert({
+        exam_id: state.activeExam.id,
+        user_id: state.user.id,
+        answers: state.answers,
+        score,
+        correct_count: correct,
+        wrong_count: wrong,
+        blank_count: blank
+      }).select().single();
+      localStorage.removeItem('ans_' + state.activeExam.id);
+      state.lastResult = data || { score, correct_count: correct, wrong_count: wrong, blank_count: blank };
+      await refreshData();
+      render();
+    }
+
+    const fmtTime = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+    function render() {
+      applyDark();
+      const app = document.getElementById('app');
+
+      if (!state.sb || !state.user) {
+        app.innerHTML = `
+          <div class="max-w-md mx-auto pt-10 px-4 space-y-6">
+            <div class="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow space-y-4">
+              <h1 class="text-2xl font-bold text-blue-600 text-center">AZOTA AI</h1>
+              <p class="text-xs text-center text-slate-500">Cấu hình Supabase & Gemini AI (lưu cục bộ trên trình duyệt)</p>
+              <input id="cfgSbUrl" value="${state.cfg.sbUrl}" placeholder="Supabase URL" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+              <input id="cfgSbKey" value="${state.cfg.sbKey}" placeholder="Supabase Anon Key" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+              <input id="cfgGem" value="${state.cfg.geminiKey}" placeholder="Gemini API Key" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+              <button onclick="saveCfg()" class="w-full bg-slate-800 text-white py-2 rounded-lg text-sm font-semibold">Lưu cấu hình</button>
+              <hr class="border-slate-200 dark:border-slate-800" />
+              <input id="authEmail" type="email" placeholder="Email" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+              <input id="authPass" type="password" placeholder="Mật khẩu" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+              <div class="flex gap-2">
+                <button onclick="doAuth('login')" class="flex-1 bg-blue-600 text-white py-2.5 rounded-lg text-sm font-semibold">Đăng nhập</button>
+                <button onclick="doAuth('register')" class="flex-1 bg-emerald-600 text-white py-2.5 rounded-lg text-sm font-semibold">Đăng ký</button>
+              </div>
+              <button onclick="doReset()" class="w-full text-xs text-blue-500 hover:underline">Quên mật khẩu?</button>
+              <p id="authMsg" class="text-xs text-center text-rose-500"></p>
+            </div>
+          </div>`;
+        return;
+      }
+
+      const filtered = state.exams.filter(ex =>
+        (!state.search || ex.title.toLowerCase().includes(state.search.toLowerCase())) &&
+        (!state.subjectFilter || ex.subject === state.subjectFilter) &&
+        (!state.gradeFilter || ex.grade === state.gradeFilter)
+      );
+
+      let body = '';
+      if (state.tab === 'home') {
+        body = `
+          <div class="grid md:grid-cols-12 gap-6">
+            <div class="md:col-span-5 space-y-4">
+              <form onsubmit="generateExam(event)" class="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
+                <h2 class="font-bold text-lg">Tạo đề thi bằng AI</h2>
+                <input id="docFile" type="file" accept=".docx,.pdf,.pptx" class="w-full text-xs border p-2 rounded-lg" required />
+                <input id="exTitle" placeholder="Tên đề thi" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+                <div class="grid grid-cols-2 gap-2">
+                  <select id="exSubject" class="p-2.5 border rounded-lg text-slate-900 text-sm"><option>Toán</option><option>Vật lí</option><option>Hóa học</option><option>Tiếng Anh</option><option>Ngữ văn</option><option>Sinh học</option></select>
+                  <select id="exGrade" class="p-2.5 border rounded-lg text-slate-900 text-sm"><option>Lớp 10</option><option>Lớp 11</option><option>Lớp 12</option><option>Đại học</option></select>
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                  <select id="exDiff" class="p-2 border rounded-lg text-slate-900 text-sm"><option>Dễ</option><option selected>Trung bình</option><option>Khó</option></select>
+                  <select id="exType" class="p-2 border rounded-lg text-slate-900 text-sm"><option value="mcq">Trắc nghiệm</option><option value="true_false">Đúng/Sai</option><option value="fill_blank">Điền khuyết</option></select>
+                  <input id="exCount" type="number" value="10" min="1" max="40" class="p-2 border rounded-lg text-slate-900 text-sm" />
+                </div>
+                <input id="exDuration" type="number" value="45" min="5" max="180" placeholder="Thời gian (phút)" class="w-full p-2.5 border rounded-lg text-slate-900 text-sm" />
+                <button ${state.busy ? 'disabled' : ''} class="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 rounded-xl disabled:opacity-50">
+                  ${state.busy ? state.msg : 'TẠO ĐỀ THI BẰNG AI'}
+                </button>
+              </form>
+              <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex gap-2">
+                <input id="joinCode" placeholder="Nhập mã đề bạn bè..." class="flex-1 p-2 border rounded-lg text-slate-900 text-sm" />
+                <button onclick="joinByCode()" class="bg-emerald-600 text-white px-4 rounded-lg text-sm font-semibold">Vào thi</button>
+              </div>
+            </div>
+
+            <div class="md:col-span-7 space-y-3">
+              <div class="flex flex-wrap gap-2">
+                <input value="${state.search}" oninput="state.search=this.value;render()" placeholder="Tìm đề..." class="flex-1 p-2 border rounded-lg text-slate-900 text-sm" />
+                <select onchange="state.subjectFilter=this.value;render()" class="p-2 border rounded-lg text-slate-900 text-sm"><option value="">Tất cả môn</option><option>Toán</option><option>Vật lí</option><option>Hóa học</option><option>Tiếng Anh</option><option>Ngữ văn</option><option>Sinh học</option></select>
+                <select onchange="state.gradeFilter=this.value;render()" class="p-2 border rounded-lg text-slate-900 text-sm"><option value="">Tất cả lớp</option><option>Lớp 10</option><option>Lớp 11</option><option>Lớp 12</option><option>Đại học</option></select>
+              </div>
+              ${filtered.map(ex => `
+                <div class="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <div>
+                    <div class="font-semibold">${ex.title}</div>
+                    <div class="text-xs text-slate-500">${ex.subject} • ${ex.grade} • ${ex.difficulty} • ${ex.duration_minutes} phút • Mã: <b class="text-blue-500">${ex.share_code}</b></div>
+                  </div>
+                  <div class="flex gap-2">
+                    <button onclick="toggleFav('${ex.id}', ${!!ex.is_favorite})" class="px-2 py-1.5 border rounded-lg text-xs">${ex.is_favorite ? '★' : '☆'}</button>
+                    <button onclick="openEditor('${ex.id}')" class="px-3 py-1.5 border rounded-lg text-xs font-semibold">Sửa</button>
+                    <button onclick="startExam('${ex.id}')" class="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold">Làm bài</button>
+                  </div>
+                </div>
+              `).join('') || '<p class="text-sm text-slate-500">Chưa có đề thi nào.</p>'}
+            </div>
+          </div>`;
+      } else if (state.tab === 'edit') {
+        body = `
+          <div class="space-y-4">
+            <div class="flex flex-wrap justify-between items-center gap-2 bg-white dark:bg-slate-900 p-4 rounded-2xl border">
+              <div class="flex gap-2 flex-1">
+                <input value="${state.activeExam.title}" oninput="state.activeExam.title=this.value" class="p-2 border rounded-lg text-slate-900 flex-1" />
+                <input type="number" value="${state.activeExam.duration_minutes}" oninput="state.activeExam.duration_minutes=this.value" class="w-24 p-2 border rounded-lg text-slate-900" />
+              </div>
+              <div class="flex gap-2">
+                <button onclick="shuffleQuestions()" class="px-3 py-2 border rounded-lg text-sm">Đảo câu</button>
+                <button onclick="addQuestion()" class="px-3 py-2 bg-emerald-600 text-white rounded-lg text-sm">+ Thêm câu</button>
+                <button onclick="saveEditor()" class="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-semibold">Lưu đề</button>
+              </div>
+            </div>
+       
